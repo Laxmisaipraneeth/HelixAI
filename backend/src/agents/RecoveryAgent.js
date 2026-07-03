@@ -3,6 +3,33 @@ import { Recovery, Incident } from '../models/index.js';
 import RecoveryManager from '../services/RecoveryManager.js';
 import { v4 as uuidv4 } from 'uuid';
 
+// JSON Schema for the LLM's recovery-action recommendation - mirrors the shape
+// documented in getSystemPrompt() below, enforced via withStructuredOutput()
+// instead of hand-parsing raw LLM text.
+const RECOVERY_ACTION_SCHEMA = {
+  title: 'RecoveryActionIntent',
+  type: 'object',
+  properties: {
+    analysis: { type: 'string', description: 'Root cause description based on evidence' },
+    recommended_action: {
+      type: 'string',
+      enum: ['reboot_instance', 'stop_instance', 'start_instance', 'invoke_lambda', 'reboot_rds', 'none'],
+    },
+    target: {
+      type: 'object',
+      properties: {
+        resourceType: { type: 'string', enum: ['ec2', 'lambda', 'rds'] },
+        resourceId: { type: 'string' },
+        resourceName: { type: 'string' },
+      },
+    },
+    risk_level: { type: 'string', enum: ['Low', 'High'] },
+    reasoning: { type: 'string' },
+    confidence: { type: 'number', minimum: 0, maximum: 1 },
+  },
+  required: ['analysis', 'recommended_action', 'reasoning', 'confidence'],
+};
+
 /**
  * RecoveryAgent - Automated infrastructure recovery with REAL AWS integration
  * Uses RecoveryManager for HITL approval on high-risk actions
@@ -103,26 +130,14 @@ If no action is needed, return:
       this.log(`AWS state fetch failed: ${err.message}`, 'warn');
     }
 
-    // Query LLM for action intent
+    // Query LLM for action intent - schema-enforced, no manual JSON parsing needed
     let actionIntent;
     try {
-      const llmResponse = await this.queryLLM(
+      actionIntent = await this.queryLLMStructured(
         'Analyze this issue and recommend a specific AWS recovery action:',
-        { issue: data, awsState, logs: data?.logs?.slice(0, 20), cloudwatchSource: data?._cloudwatchSource }
+        { issue: data, awsState, logs: data?.logs?.slice(0, 20), cloudwatchSource: data?._cloudwatchSource },
+        RECOVERY_ACTION_SCHEMA
       );
-
-      // Parse structured JSON response
-      try {
-        actionIntent = JSON.parse(llmResponse);
-      } catch (e) {
-        // Try extracting JSON from markdown code block
-        const jsonMatch = llmResponse.match(/```(?:json)?\s*([\s\S]*?)```/);
-        if (jsonMatch) {
-          actionIntent = JSON.parse(jsonMatch[1]);
-        } else {
-          actionIntent = { analysis: llmResponse, recommended_action: 'none', reasoning: 'Could not parse structured response', confidence: 0.3 };
-        }
-      }
     } catch (err) {
       this.log(`LLM action intent failed: ${err.message}`, 'error');
       return { status: 'error', message: 'Failed to generate action intent', error: err.message };

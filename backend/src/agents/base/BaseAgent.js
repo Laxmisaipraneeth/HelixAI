@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import logger from '../../utils/logger.js';
-import { queryLLM } from '../../config/langchain.js';
+import { queryLLM, queryLLMStructured } from '../../config/langchain.js';
 import { setAgentState, getAgentState, publishEvent } from '../../config/redis.js';
 import { publishToAgent, broadcastMessage } from '../../config/rabbitmq.js';
 import { AgentState, Message, Company } from '../../models/index.js';
@@ -105,11 +105,61 @@ class BaseAgent {
       correlationId: message.correlationId || uuidv4(),
     });
 
-    // Publish to message queue
-    const messageId = await publishToAgent(targetAgent, msgData);
-    
+    // Publish to the target agent's tenant-scoped queue
+    const messageId = await publishToAgent(targetAgent, msgData, this.companyId);
+
     this.log(`Sent message to ${targetAgent}`, 'debug', { messageId });
     return messageId;
+  }
+
+  /**
+   * Handle an inbound message delivered from this agent's RabbitMQ queue.
+   * Dispatch by type:
+   *  - collaboration / collaboration-request → run process() and reply to the sender
+   *  - collaboration-response               → record the reply in memory
+   *  - request / notification / task / *    → run process()
+   * Hop-tracking and dead-lettering are handled by the queue consumer, so this
+   * method just routes the work; a throw here causes the message to be dead-lettered.
+   * @param {Object} message - The received message envelope { from, type, payload, ... }
+   */
+  async handleMessage(message) {
+    const { from, type = 'notification', payload: envelope = {}, id } = message;
+    this.log(`Received '${type}' message from ${from || 'unknown'}`, 'info', { messageId: id });
+
+    if (type === 'collaboration' || type === 'collaboration-request') {
+      const query = envelope.query || envelope.payload || envelope;
+      const result = await this.process({
+        action: query.action || 'process',
+        data: query.data || query,
+      });
+      const replyTo = envelope.replyTo || from;
+      if (replyTo && this.orchestrator) {
+        await this.orchestrator.routeMessage(this.name, replyTo, {
+          type: 'collaboration-response',
+          correlationId: envelope.correlationId,
+          result,
+        });
+      }
+      return result;
+    }
+
+    if (type === 'collaboration-response') {
+      await this.storeMemory({
+        type: 'collaboration-response',
+        context: { from, correlationId: envelope.correlationId },
+        outcome: 'received',
+        importance: 0.6,
+      });
+      return null;
+    }
+
+    // request / notification / task / default. Agents nest the real instruction
+    // under a `payload` key inside the message payload; fall back to the envelope.
+    const work = envelope.payload || envelope;
+    return this.process({
+      action: work.action || 'process',
+      data: work.data || work,
+    });
   }
 
   /**
@@ -124,7 +174,7 @@ class BaseAgent {
       priority: message.priority || 2,
     };
 
-    await broadcastMessage(msgData);
+    await broadcastMessage(msgData, this.companyId);
     this.log('Broadcasted message to all agents', 'debug');
   }
 
@@ -228,6 +278,34 @@ ${prompt}
       return response;
     } catch (error) {
       this.log(`LLM query failed: ${error.message}`, 'error');
+      throw error;
+    }
+  }
+
+  /**
+   * Query LLM for a schema-conformant JSON response - no manual parsing needed
+   * @param {string} prompt - User prompt
+   * @param {Object} context - Additional context
+   * @param {Object} schema - JSON Schema describing the expected response shape
+   * @returns {Promise<Object>} - Parsed, schema-conformant response
+   */
+  async queryLLMStructured(prompt, context = {}, schema) {
+    const systemPrompt = this.getSystemPrompt();
+    const contextStr = JSON.stringify(context, null, 2);
+
+    const fullPrompt = `
+Context:
+${contextStr}
+
+Request:
+${prompt}
+    `.trim();
+
+    try {
+      const response = await queryLLMStructured(systemPrompt, fullPrompt, schema, { companyId: this.companyId });
+      return response;
+    } catch (error) {
+      this.log(`Structured LLM query failed: ${error.message}`, 'error');
       throw error;
     }
   }

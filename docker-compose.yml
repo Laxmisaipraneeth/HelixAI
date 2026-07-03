@@ -20,6 +20,13 @@ services:
       - JWT_EXPIRES_IN=24h
       - ENCRYPTION_KEY=${ENCRYPTION_KEY}
       - FRONTEND_URL=${FRONTEND_URL}
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT}
+      - SMTP_SECURE=${SMTP_SECURE}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASS=${SMTP_PASS}
+      - SMTP_FROM=${SMTP_FROM}
+      - SMTP_TIMEOUT_MS=${SMTP_TIMEOUT_MS}
     depends_on:
       redis:
         condition: service_healthy

@@ -5,6 +5,7 @@ import connectDB from './src/config/database.js';
 import { connectRedis } from './src/config/redis.js';
 import { connectRabbitMQ } from './src/config/rabbitmq.js';
 import { initializeLangChain } from './src/config/langchain.js';
+import { initializeScheduler } from './src/config/scheduler.js';
 import { initializeWebSocket } from './src/websocket/socketHandler.js';
 import logger from './src/utils/logger.js';
 
@@ -24,6 +25,9 @@ const startServer = async () => {
 
     // Initialize LangChain
     initializeLangChain();
+
+    // Register cron jobs for scheduled workflows (autonomous/periodic monitoring)
+    await initializeScheduler();
 
     // Create HTTP server
     const server = http.createServer(app);

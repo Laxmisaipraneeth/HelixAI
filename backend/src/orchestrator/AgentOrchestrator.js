@@ -69,6 +69,7 @@ export class AgentOrchestrator {
 
     try {
       await this.setupMessageHandlers();
+      await this.setupAgentConsumers();
     } catch (err) {
       logger.warn(`[Orchestrator] Message handlers setup failed (RabbitMQ may not be running): ${err.message}`);
     }
@@ -108,7 +109,7 @@ export class AgentOrchestrator {
       logger.warn(`[Orchestrator] Unknown target agent: ${to}`);
       return null;
     }
-    return await publishToAgent(to, { from, to, ...message, timestamp: Date.now() });
+    return await publishToAgent(to, { from, to, ...message, timestamp: Date.now() }, this.companyId);
   }
 
   async broadcastMessage(from, message) {
@@ -695,7 +696,19 @@ Synthesize these multi-agent results into a consolidated workflow insight.`;
     await subscribeToQueue('ORCHESTRATOR', async (message) => {
       logger.debug('[Orchestrator] Received message:', message.type);
       await this.handleMessage(message);
-    });
+    }, this.companyId);
+  }
+
+  /**
+   * Subscribe every agent to its own tenant-scoped queue so that inter-agent
+   * messages (e.g. CrashDiagnostic → Recovery) are actually consumed and acted on.
+   * Each message is dispatched to the agent's handleMessage().
+   */
+  async setupAgentConsumers() {
+    for (const [name, agent] of this.agents) {
+      await subscribeToQueue(name, (message) => agent.handleMessage(message), this.companyId);
+    }
+    logger.info(`[Orchestrator] Agent consumers active for ${this.agents.size} agents (company ${this.companyId})`);
   }
 
   async handleMessage(message) {

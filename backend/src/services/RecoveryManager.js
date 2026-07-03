@@ -2,6 +2,7 @@ import { PendingAction } from '../models/index.js';
 import { publishEvent } from '../config/redis.js';
 import { v4 as uuidv4 } from 'uuid';
 import * as awsCloudService from './awsCloudService.js';
+import { sendPendingActionEmail } from './emailNotificationService.js';
 import logger from '../utils/logger.js';
 
 /**
@@ -88,6 +89,12 @@ class RecoveryManager {
         target: recommendedAction?.target,
         reasoning, dryRunResult,
       });
+
+      try {
+        await sendPendingActionEmail(action);
+      } catch (err) {
+        logger.error(`[RecoveryManager] Failed to send pending action email for ${actionId}: ${err.message}`);
+      }
 
       logger.info(`[RecoveryManager] High-risk action ${actionId} pending approval`);
       return { status: 'pending_approval', actionId, action: action.toObject() };
