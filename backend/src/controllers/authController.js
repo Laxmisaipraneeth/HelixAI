@@ -18,20 +18,27 @@ export const register = async (req, res, next) => {
       },
     });
 
-    // Create admin user
-    const hashedPassword = await hashPassword(password);
-    const user = await User.create({
-      company: company._id,
-      firstName,
-      lastName,
-      email,
-      password: hashedPassword,
-      role: 'admin',
-      permissions: ['view_dashboard', 'manage_agents', 'execute_workflows', 'view_analytics', 'manage_company', 'manage_users'],
-    });
+    // Create admin user — roll back the company if this fails so we never
+    // leave an orphaned company behind (standalone MongoDB has no transactions).
+    let user;
+    try {
+      const hashedPassword = await hashPassword(password);
+      user = await User.create({
+        company: company._id,
+        firstName,
+        lastName,
+        email,
+        password: hashedPassword,
+        role: 'admin',
+        permissions: ['view_dashboard', 'manage_agents', 'execute_workflows', 'view_analytics', 'manage_company', 'manage_users'],
+      });
+    } catch (userError) {
+      await Company.deleteOne({ _id: company._id });
+      throw userError;
+    }
 
     // Generate token
-    const token = jwt.sign({ userId: user._id }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN });
+    const token = jwt.sign({ userId: user._id, companyId: company._id }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN });
 
     res.status(201).json({
       message: 'Registration successful',
@@ -63,7 +70,7 @@ export const login = async (req, res, next) => {
     user.lastLogin = new Date();
     await user.save();
 
-    const token = jwt.sign({ userId: user._id }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN });
+    const token = jwt.sign({ userId: user._id, companyId: user.company._id }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN });
 
     res.json({
       token,

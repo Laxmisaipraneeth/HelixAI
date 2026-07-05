@@ -65,16 +65,25 @@ export const retryWithBackoff = async (fn, maxRetries = 3, baseDelay = 1000) => 
   throw lastError;
 };
 
-// Parse error signature from log message
-export const extractErrorSignature = (message) => {
-  // Remove timestamps, IDs, and variable parts
+/**
+ * Create a short signature from a log message for grouping similar logs.
+ * Normalizes the variable parts — timestamps, IDs, numbers — so that
+ * "Connection timeout after 3012ms" and "Connection timeout after 7844ms"
+ * collapse into the same group.
+ *
+ * This is the single signature algorithm for the whole system: both the
+ * CloudWatch filtering pipeline (filterAndGroupLogs) and the agents
+ * (LogIntelligenceAgent.extractErrors) must group by the same signature,
+ * otherwise their error counts disagree for the same input.
+ */
+export const createSignature = (message) => {
   return message
-    .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/g, '')
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '')
-    .replace(/\b\d+\b/g, 'N')
+    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.\dZ]*/g, '<TS>') // timestamps
+    .replace(/\b(?=[0-9a-f]*[a-f])[0-9a-f]{8,}\b/gi, '<ID>')           // hex IDs (must contain a letter, so epoch numbers stay <N>)
+    .replace(/\d+/g, '<N>')                                             // numbers
     .replace(/\s+/g, ' ')
     .trim()
-    .substring(0, 100);
+    .substring(0, 200);
 };
 
 // Calculate confidence score

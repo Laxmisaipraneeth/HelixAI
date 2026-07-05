@@ -9,6 +9,17 @@ import logger from '../utils/logger.js';
 
 // Cache LLM instances per company to avoid re-creating on every call
 const llmCache = new Map();
+const LLM_CACHE_TTL = 300000; // 5 minutes
+
+// Sweep expired entries so decrypted-key-holding clients don't accumulate
+// in memory forever — the on-read TTL check alone never deletes anything.
+// unref() keeps this timer from holding the process open on shutdown.
+setInterval(() => {
+  const now = Date.now();
+  for (const [companyId, entry] of llmCache) {
+    if (now - entry.createdAt >= LLM_CACHE_TTL) llmCache.delete(companyId);
+  }
+}, LLM_CACHE_TTL).unref();
 
 /**
  * Create an LLM instance for a specific provider/model/apiKey combo
@@ -28,7 +39,6 @@ function createLLM(provider, model, apiKey) {
       return new ChatGoogleGenerativeAI({
         apiKey: apiKey,
         model: model || 'gemini-2.0-flash',
-        model: model || 'gemini-2.0-flash', // Keep for backward compatibility if needed
         ...commonOpts,
       });
 
@@ -63,7 +73,7 @@ function createLLM(provider, model, apiKey) {
 async function getLLMForCompany(companyId) {
   // Check cache first
   const cached = llmCache.get(companyId);
-  if (cached && Date.now() - cached.createdAt < 300000) { // 5-min TTL
+  if (cached && Date.now() - cached.createdAt < LLM_CACHE_TTL) {
     return cached.llm;
   }
 
@@ -159,8 +169,6 @@ export const initializeLangChain = () => {
     logger.error('Error initializing LangChain:', error.message);
   }
 };
-
-export const getLLM = () => fallbackLLM;
 
 /**
  * Clear cached LLM for a company (call when LLM settings change)

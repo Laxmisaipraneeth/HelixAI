@@ -64,8 +64,6 @@ const buildSTSClient    = (c) => new STSClient(buildCreds(c));
 //  CloudWatch Logs (existing functionality preserved)
 // ═══════════════════════════════════════════════════════════════════════════
 
-const LEVEL_PRIORITY = { fatal: 5, critical: 5, error: 4, warn: 3, warning: 3, info: 2, debug: 1, trace: 0 };
-
 function parseLevel(message) {
   const upper = message.toUpperCase();
   if (upper.includes('FATAL') || upper.includes('CRITICAL')) return 'fatal';
@@ -73,16 +71,6 @@ function parseLevel(message) {
   if (upper.includes('WARN'))  return 'warn';
   if (upper.includes('DEBUG') || upper.includes('TRACE')) return 'debug';
   return 'info';
-}
-
-function createSignature(message) {
-  return message
-    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.\dZ]*/g, '<TS>')
-    .replace(/[0-9a-f]{8,}/gi, '<ID>')
-    .replace(/\d+/g, '<N>')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .substring(0, 200);
 }
 
 export async function listLogGroups(credentials) {
@@ -137,56 +125,8 @@ export async function fetchLogs(credentials, logGroupName, options = {}) {
   return events;
 }
 
-export function filterAndGroupLogs(rawLogs, options = {}) {
-  const maxCritical   = options.maxCritical   ?? rawLogs.length;
-  const maxWarnings   = options.maxWarnings   ?? 50;
-  const maxInfoSample = options.maxInfoSample ?? 20;
-
-  const critical = [], warnings = [], info = [];
-  for (const log of rawLogs) {
-    const p = LEVEL_PRIORITY[log.level] ?? 2;
-    if (p >= 4) critical.push(log);
-    else if (p === 3) warnings.push(log);
-    else info.push(log);
-  }
-
-  function groupBySignature(logs, maxGroups) {
-    const map = new Map();
-    for (const log of logs) {
-      const sig = createSignature(log.message);
-      if (!map.has(sig)) {
-        map.set(sig, { signature: sig, level: log.level, count: 0, firstSeen: log.timestamp, lastSeen: log.timestamp, sample: log, source: log.source });
-      }
-      const grp = map.get(sig);
-      grp.count++;
-      if (log.timestamp > grp.lastSeen) grp.lastSeen = log.timestamp;
-      if (log.timestamp < grp.firstSeen) grp.firstSeen = log.timestamp;
-    }
-    return Array.from(map.values()).sort((a, b) => b.count - a.count).slice(0, maxGroups);
-  }
-
-  const criticalLogs = critical.slice(0, maxCritical);
-  const warningGroups = groupBySignature(warnings, maxWarnings);
-  const infoSamples = groupBySignature(info, maxInfoSample);
-  const important = [...criticalLogs, ...warningGroups.map(g => g.sample)];
-
-  return {
-    important,
-    grouped: {
-      critical: { count: critical.length, logs: criticalLogs },
-      warnings: { count: warnings.length, groups: warningGroups },
-      info:     { count: info.length, samples: infoSamples },
-    },
-    meta: {
-      totalRaw: rawLogs.length,
-      totalImportant: important.length,
-      reductionRatio: rawLogs.length > 0
-        ? ((1 - important.length / rawLogs.length) * 100).toFixed(1) + '%'
-        : '0%',
-      processedAt: new Date(),
-    },
-  };
-}
+// NOTE: log filtering/grouping lives in awsCloudWatchService.js
+// (filterAndGroupLogs) — a duplicate copy was removed from this file.
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  STS — Validate Credentials

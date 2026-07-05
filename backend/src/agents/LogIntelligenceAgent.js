@@ -1,6 +1,6 @@
 import BaseAgent from './base/BaseAgent.js';
 import { Incident } from '../models/index.js';
-import { extractErrorSignature } from '../utils/helpers.js';
+import { createSignature } from '../utils/helpers.js';
 
 /**
  * LogIntelligenceAgent - Analyzes application logs
@@ -99,10 +99,53 @@ Provide your analysis in JSON format with the following structure:
           return await this.detectPatterns(logs);
         case 'extract_errors':
           return await this.extractErrors(logs);
+        case 'correlate_logs':
+          return await this.correlateLogs(actionData || {});
         default:
           return await this.analyzeLogs(logs);
       }
     });
+  }
+
+  /**
+   * Correlate logs around an anomaly window — answers AnomalyDetection's
+   * correlate_logs request. Scopes the provided logs to the anomaly time
+   * range (and, when possible, the affected resources) then runs the
+   * standard analysis on just that slice.
+   * @param {Object} data - { timeRange: {start, end}, resources: string[], logs: [] }
+   */
+  async correlateLogs(data) {
+    const { timeRange, resources = [], logs = [] } = data;
+
+    const start = timeRange?.start ? new Date(timeRange.start).getTime() : 0;
+    const end = timeRange?.end ? new Date(timeRange.end).getTime() : Infinity;
+
+    const inWindow = logs.filter(l => {
+      const t = new Date(l.timestamp).getTime();
+      return !Number.isNaN(t) && t >= start && t <= end;
+    });
+
+    // Resource scoping is best-effort: log entries identify their origin via
+    // source.service / source.instance, which only sometimes matches the
+    // anomaly's resourceId. Fall back to the full window when nothing matches.
+    const scoped = resources.length > 0
+      ? inWindow.filter(l => resources.includes(l.source?.service) || resources.includes(l.source?.instance))
+      : inWindow;
+    const target = scoped.length > 0 ? scoped : inWindow;
+
+    this.log(`Correlating ${target.length} logs in anomaly window (${logs.length} provided, ${inWindow.length} in window, ${scoped.length} resource-matched)`, 'info');
+
+    const analysis = await this.analyzeLogs(target);
+    return {
+      ...analysis,
+      correlation: {
+        requestedResources: resources,
+        timeRange,
+        logsProvided: logs.length,
+        logsInWindow: inWindow.length,
+        logsResourceMatched: scoped.length,
+      },
+    };
   }
 
   /**
@@ -219,7 +262,7 @@ Provide your analysis in JSON format with the following structure:
     const signatureMap = new Map();
 
     for (const log of logs) {
-      const signature = extractErrorSignature(log.message || '');
+      const signature = createSignature(log.message || '');
 
       if (!signatureMap.has(signature)) {
         signatureMap.set(signature, {

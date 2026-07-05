@@ -4,6 +4,7 @@ import {
   FilterLogEventsCommand,
 } from '@aws-sdk/client-cloudwatch-logs';
 import logger from '../utils/logger.js';
+import { createSignature } from '../utils/helpers.js';
 
 /**
  * AWS CloudWatch Service
@@ -33,21 +34,6 @@ function parseLevel(message) {
   if (upper.includes('DEBUG'))    return 'debug';
   if (upper.includes('TRACE'))    return 'debug';
   return 'info';
-}
-
-/**
- * Create a short signature from a message for grouping similar logs.
- * Strips numbers, IDs, timestamps so that "Connection timeout after 3012ms"
- * and "Connection timeout after 7844ms" collapse into the same group.
- */
-function createSignature(message) {
-  return message
-    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.\dZ]*/g, '<TS>')   // timestamps
-    .replace(/[0-9a-f]{8,}/gi, '<ID>')                                       // hex IDs
-    .replace(/\d+/g, '<N>')                                                   // numbers
-    .replace(/\s+/g, ' ')
-    .trim()
-    .substring(0, 200);
 }
 
 // ─── Client factory ───────────────────────────────────────────────────────────

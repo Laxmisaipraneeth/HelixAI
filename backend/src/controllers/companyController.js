@@ -1,4 +1,5 @@
 import { Company } from '../models/index.js';
+import { clearLLMCache } from '../config/langchain.js';
 
 // Get company details
 export const getCompany = async (req, res, next) => {
@@ -111,6 +112,7 @@ export const setLlmApiKey = async (req, res, next) => {
     company.llmSettings.provider = provider || 'openai';
     company.llmSettings.model = model || 'gpt-4o-mini';
     await company.save();
+    clearLLMCache(req.companyId); // drop the cached client so the new key takes effect immediately
 
     res.json({ message: 'LLM API key saved successfully' });
   } catch (error) {
@@ -141,6 +143,7 @@ export const saveLlmConfig = async (req, res, next) => {
     }
 
     await company.save();
+    clearLLMCache(req.companyId);
 
     const configs = company.getLLMConfigsMasked();
     res.json({ message: 'LLM configuration saved successfully', configs });
@@ -186,6 +189,7 @@ export const setActiveLlmConfig = async (req, res, next) => {
     company.llmSettings.isConfigured = true;
 
     await company.save();
+    clearLLMCache(req.companyId);
 
     const configs = company.getLLMConfigsMasked();
     res.json({ message: 'Active LLM configuration updated', configs });
@@ -219,6 +223,7 @@ export const deleteLlmConfig = async (req, res, next) => {
     }
 
     await company.save();
+    clearLLMCache(req.companyId);
 
     const configs = company.getLLMConfigsMasked();
     res.json({ message: 'LLM configuration deleted', configs });

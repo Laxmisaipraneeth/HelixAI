@@ -21,7 +21,6 @@ const userSchema = new mongoose.Schema({
   email: {
     type: String,
     required: [true, 'Email is required'],
-    unique: true,
     lowercase: true,
     match: [/^\S+@\S+\.\S+$/, 'Please enter a valid email'],
   },
@@ -88,7 +87,10 @@ userSchema.virtual('fullName').get(function() {
 });
 
 // Indexes
-userSchema.index({ company: 1 });
+// Email is unique per company (B2B multi-tenant) — the same person can belong
+// to multiple companies. This compound index also serves company-only lookups
+// via its { company: 1 } prefix, so a standalone company index is redundant.
+userSchema.index({ company: 1, email: 1 }, { unique: true });
 userSchema.index({ company: 1, role: 1 });
 
 const User = mongoose.model('User', userSchema);

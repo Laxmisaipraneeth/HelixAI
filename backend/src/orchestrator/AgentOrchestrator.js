@@ -203,21 +203,23 @@ export class AgentOrchestrator {
         return null;
       }
 
-      // Compute stats for metadata but give agents ALL raw logs
-      // so they can do their own filtering
+      // Collapse raw logs into the high-signal set BEFORE any agent/LLM sees them:
+      // all critical logs + one representative sample per warning signature group.
+      // This is the signature-based noise-reduction step — agents receive
+      // filtered.important, never the full raw dump.
       const filtered = filterAndGroupLogs(rawLogs, {
         maxCritical: 100,
         maxWarnings: 50,
         maxInfoSample: 20,
       });
 
-      logger.info(`[Orchestrator][CW] Fetched ${rawLogs.length} logs from ${logGroupName} for workflow (${filtered.meta.totalImportant} important)`);
+      logger.info(`[Orchestrator][CW] Fetched ${rawLogs.length} logs from ${logGroupName}, filtered to ${filtered.meta.totalImportant} high-signal logs (${filtered.meta.reductionRatio} reduction)`);
 
       return {
-        logs: rawLogs,
+        logs: filtered.important,
         meta: {
           injected: true,
-          logCount: rawLogs.length,
+          logCount: filtered.important.length,
           logGroup: logGroupName,
           reductionRatio: filtered.meta.reductionRatio,
           totalRaw: filtered.meta.totalRaw,

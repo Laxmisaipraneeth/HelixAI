@@ -10,13 +10,24 @@ class AnomalyDetectionAgent extends BaseAgent {
   constructor(orchestrator, companyId) {
     super('AnomalyDetection', orchestrator, companyId);
     
-    this.baselines = new Map();
     this.config = {
       ...this.config,
       windowSize: 60,
       zScoreThreshold: 2.5,
       minDataPoints: 10,
+      // Single cap used consistently for persisting, messaging, and returning
+      // anomalies — previously three different uncoordinated limits (10/∞/20).
+      maxAnomaliesReported: 20,
+      // EMA weight for the newest batch when updating a baseline: the last
+      // batch contributes 30%, accumulated history 70%.
+      baselineAlpha: 0.3,
     };
+
+    // Baselines live in this.state.baselines (a plain object keyed by
+    // "metricName:resourceId") so updateState() persists them to Redis and
+    // initialize() restores them across restarts — a baseline that resets on
+    // every deploy never learns anything.
+    this.state.baselines = this.state.baselines || {};
   }
 
   getSystemPrompt() {
@@ -185,6 +196,12 @@ Provide analysis in JSON format:
    * Detect anomalies — now with REAL-TIME AWS metrics
    */
   async detectAnomalies(data) {
+    // Peers (e.g. CrashDiagnostic's correlation_request) send a bare array of
+    // log/error entries rather than a {metrics, logs} object — normalize it so
+    // that shape flows into the log-derivation branch below instead of being
+    // silently ignored.
+    if (Array.isArray(data)) data = { logs: data };
+
     let metrics = data?.metrics || [];
 
     // If CloudWatch logs were injected, derive synthetic series
@@ -235,21 +252,25 @@ Provide analysis in JSON format:
         continue;
       }
 
-      const baseline = await this.getBaseline(metric.name, metric.resourceId);
+      const baseline = this.getBaseline(metric.name, metric.resourceId);
       const statAnomalies = this.detectStatisticalAnomalies(metric, baseline);
       anomalies.push(...statAnomalies);
       const patternAnomalies = this.detectPatternAnomalies(metric);
       anomalies.push(...patternAnomalies);
-      await this.updateBaselineWithData(metric.name, metric.resourceId, metric.values);
+      this.updateBaselineWithData(metric.name, metric.resourceId, metric.values);
     }
+
+    // Persist all baseline updates in one write instead of one per metric
+    await this.updateState({ baselines: this.state.baselines });
 
     const rankedAnomalies = this.rankAnomalies(anomalies);
+    const cap = this.config.maxAnomaliesReported;
 
-    for (const anomaly of rankedAnomalies.slice(0, 10)) {
-      await this.recordAnomaly(anomaly);
-    }
+    // Persist the same top-N set the response reports, in parallel — the
+    // writes are independent
+    await Promise.all(rankedAnomalies.slice(0, cap).map(a => this.recordAnomaly(a)));
 
-    const criticalAnomalies = rankedAnomalies.filter(a => a.severity === 'critical');
+    const criticalAnomalies = rankedAnomalies.filter(a => a.severity === 'critical').slice(0, cap);
     if (criticalAnomalies.length > 0) {
       await this.sendMessage('ResourceOptimization', {
         type: 'notification',
@@ -258,7 +279,14 @@ Provide analysis in JSON format:
       });
       await this.sendMessage('LogIntelligence', {
         type: 'request',
-        payload: { action: 'correlate_logs', timeRange: this.getAnomalyTimeRange(criticalAnomalies), resources: criticalAnomalies.map(a => a.resourceId) },
+        payload: {
+          action: 'correlate_logs',
+          timeRange: this.getAnomalyTimeRange(criticalAnomalies),
+          resources: criticalAnomalies.map(a => a.resourceId),
+          // Ship the logs we already have so the receiver can actually scope
+          // them to the window — it has no way to re-fetch them itself.
+          logs: (data?.logs || []).slice(0, 500),
+        },
         priority: 4,
       });
     }
@@ -278,14 +306,31 @@ Provide analysis in JSON format:
       totalMetrics: metrics.length,
       anomaliesDetected: rankedAnomalies.length,
       critical: criticalAnomalies.length,
-      anomalies: rankedAnomalies.slice(0, 20),
+      anomalies: rankedAnomalies.slice(0, cap),
       llmInsights,
-      severity: criticalAnomalies.length > 0 ? 'critical' : rankedAnomalies.length > 3 ? 'high' : rankedAnomalies.length > 0 ? 'medium' : 'low',
+      // Overall severity = the worst individual anomaly's severity (the list
+      // is sorted worst-first). Counting anomalies to escalate severity
+      // conflated "how many" with "how bad".
+      severity: rankedAnomalies[0]?.severity || 'low',
       confidence: rankedAnomalies.length > 0 ? rankedAnomalies[0].confidence : 0.5,
     };
   }
 
-  // ── Statistical detection (unchanged) ───────────────────────────────────
+  // ── Statistical detection ────────────────────────────────────────────────
+
+  /**
+   * P(|Z| <= z) for a standard normal — the probability that a deviation this
+   * large is NOT pure chance, assuming the metric is roughly normal. Uses the
+   * Abramowitz–Stegun erf approximation (max error ~1.5e-7).
+   * z=2.5 → ~0.9876, z=3 → ~0.9973, z=4 → ~0.99994.
+   */
+  zScoreConfidence(zScore) {
+    const x = zScore / Math.SQRT2;
+    const t = 1 / (1 + 0.3275911 * x);
+    const poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    const erf = 1 - poly * Math.exp(-x * x);
+    return Math.min(0.9999, Math.max(0, erf));
+  }
 
   detectStatisticalAnomalies(metric, baseline) {
     const anomalies = [];
@@ -305,8 +350,8 @@ Provide analysis in JSON format:
           anomalyId: `ANM-${Date.now()}-${uuidv4().slice(0, 8)}`,
           metric: metric.name, resourceId: metric.resourceId,
           type: point.value > mean ? 'spike' : 'dip', severity,
-          score: zScore / 5,
-          confidence: Math.min(0.95, 0.5 + (zScore - 2) * 0.15),
+          score: Math.min(1, zScore / 5),
+          confidence: this.zScoreConfidence(zScore),
           detection: { method: 'statistical', baseline: mean, observed: point.value, deviation: zScore },
           timestamp: point.timestamp,
         });
@@ -383,7 +428,8 @@ Provide analysis in JSON format:
 
   async updateBaseline(data) {
     const { metricName, resourceId, values } = data;
-    await this.updateBaselineWithData(metricName, resourceId, values);
+    this.updateBaselineWithData(metricName, resourceId, values);
+    await this.updateState({ baselines: this.state.baselines });
     return { success: true };
   }
 
@@ -402,9 +448,24 @@ Provide analysis in JSON format:
     const windowMs = 60000;
     for (let i = 0; i < anomalies.length; i++) {
       for (let j = i + 1; j < anomalies.length; j++) {
+        // Two detections of the same metric on the same resource are just the
+        // same ongoing spike sampled twice — not two signals corroborating
+        // each other. Only cross-resource or cross-metric pairs correlate.
+        const sameSignal =
+          anomalies[i].source?.resource === anomalies[j].source?.resource &&
+          anomalies[i].metric?.name === anomalies[j].metric?.name;
+        if (sameSignal) continue;
+
         const timeDiff = Math.abs(new Date(anomalies[i].detectedAt) - new Date(anomalies[j].detectedAt));
         if (timeDiff < windowMs) {
-          correlations.push({ anomaly1: anomalies[i].anomalyId, anomaly2: anomalies[j].anomalyId, timeDiff, metrics: [anomalies[i].metric?.name, anomalies[j].metric?.name] });
+          correlations.push({
+            anomaly1: anomalies[i].anomalyId,
+            anomaly2: anomalies[j].anomalyId,
+            timeDiff,
+            metrics: [anomalies[i].metric?.name, anomalies[j].metric?.name],
+            resources: [anomalies[i].source?.resource, anomalies[j].source?.resource],
+            crossResource: anomalies[i].source?.resource !== anomalies[j].source?.resource,
+          });
         }
       }
     }
@@ -414,11 +475,33 @@ Provide analysis in JSON format:
   // Helpers
   calculateMean(values) { const nums = values.map(v => v.value); return nums.reduce((a, b) => a + b, 0) / nums.length; }
   calculateStdDev(values, mean) { const nums = values.map(v => v.value); return Math.sqrt(nums.map(v => Math.pow(v - mean, 2)).reduce((a, b) => a + b, 0) / nums.length); }
-  async getBaseline(metricName, resourceId) { return this.baselines.get(`${metricName}:${resourceId}`); }
-  async updateBaselineWithData(metricName, resourceId, values) {
+  getBaseline(metricName, resourceId) {
+    return (this.state.baselines || {})[`${metricName}:${resourceId}`];
+  }
+  /**
+   * Blend the new batch into the stored baseline with an exponential moving
+   * average instead of overwriting it — "normal" accumulates across runs
+   * rather than meaning "whatever the last hour looked like". Mutates
+   * this.state.baselines; the caller persists via updateState() after the
+   * metric loop (one write, not one per metric).
+   */
+  updateBaselineWithData(metricName, resourceId, values) {
     if (!values?.length) return;
     const key = `${metricName}:${resourceId}`;
-    this.baselines.set(key, { mean: this.calculateMean(values), stdDev: this.calculateStdDev(values, this.calculateMean(values)), updatedAt: Date.now() });
+    const batchMean = this.calculateMean(values);
+    const batchStdDev = this.calculateStdDev(values, batchMean);
+    const prev = (this.state.baselines || {})[key];
+    const a = this.config.baselineAlpha;
+
+    this.state.baselines = this.state.baselines || {};
+    this.state.baselines[key] = prev
+      ? {
+          mean: a * batchMean + (1 - a) * prev.mean,
+          stdDev: a * batchStdDev + (1 - a) * prev.stdDev,
+          samples: (prev.samples || 0) + values.length,
+          updatedAt: Date.now(),
+        }
+      : { mean: batchMean, stdDev: batchStdDev, samples: values.length, updatedAt: Date.now() };
   }
   getThreshold(metricType) { return { cpu: 90, memory: 90, disk: 95, errors: 10, connections: 100, latency: 5000 }[metricType] || 80; }
   estimateTimeToThreshold(current, threshold, slope) {

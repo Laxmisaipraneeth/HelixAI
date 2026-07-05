@@ -37,22 +37,32 @@ class BaseAgent {
       retryAttempts: 3,
       confidenceThreshold: 0.7,
     };
+
+    // In-flight requestHelp() collaborations awaiting peer responses,
+    // keyed by correlationId
+    this._pendingCollaborations = new Map();
   }
 
   /**
-   * Initialize the agent - called when agent starts
+   * Initialize the agent - called when agent starts.
+   * Restore persisted state FIRST, then persist/broadcast once — so the
+   * status written to Redis and pushed to the dashboard always reflects
+   * the agent's real post-restore state, never a transient placeholder.
    */
   async initialize() {
     this.log('Initializing agent', 'info');
-    this.updateState({ status: 'idle' });
-    
+
     // Load previous state from Redis if available
     const savedState = await getAgentState(this.getStateKey());
     if (savedState) {
       this.state = { ...this.state, ...savedState };
       this.log('Restored previous state', 'debug');
     }
-    
+
+    // A freshly initialized instance is idle regardless of how the previous
+    // process died — any in-flight task died with it. Counters/memory persist.
+    await this.updateState({ status: 'idle', currentTask: null });
+
     return this;
   }
 
@@ -99,6 +109,10 @@ class BaseAgent {
     };
 
     // Store message in database
+    // TODO: this audit write and the queue publish below are two independent,
+    // untransacted writes — if one succeeds and the other throws, the audit
+    // trail and actual delivery disagree. Acceptable for now; revisit if the
+    // Message collection is ever used for anything stronger than debugging.
     await Message.create({
       company: this.companyId,
       ...msgData,
@@ -144,9 +158,26 @@ class BaseAgent {
     }
 
     if (type === 'collaboration-response') {
+      // Replies routed via orchestrator.routeMessage() carry correlationId and
+      // result at the top level of the message; sendMessage()-wrapped ones nest
+      // them under payload. Accept both shapes.
+      const correlationId = envelope.correlationId ?? message.correlationId;
+      const result = envelope.result ?? message.result;
+
+      // Resolve the pending requestHelp() waiting on this correlationId, if any
+      const pending = this._pendingCollaborations.get(correlationId);
+      if (pending) {
+        pending.responses.push({ from, result });
+        if (pending.responses.length >= pending.expected) {
+          clearTimeout(pending.timer);
+          this._pendingCollaborations.delete(correlationId);
+          pending.resolve(pending.responses);
+        }
+      }
+
       await this.storeMemory({
         type: 'collaboration-response',
-        context: { from, correlationId: envelope.correlationId },
+        context: { from, correlationId },
         outcome: 'received',
         importance: 0.6,
       });
@@ -179,35 +210,54 @@ class BaseAgent {
   }
 
   /**
-   * Request help from multiple agents and aggregate responses
+   * Request help from multiple agents and wait for their responses.
+   * Responses arrive asynchronously as 'collaboration-response' messages and
+   * are matched back to this call by correlationId. Resolves when every
+   * queried agent replied, or on timeout with whatever arrived by then.
    * @param {string[]} agentNames - List of agent names to query
    * @param {Object} query - Query to send
-   * @returns {Promise<Object[]>} - Responses from agents
+   * @param {number} [timeoutMs] - Max wait (defaults to config.defaultTimeout)
+   * @returns {Promise<{correlationId: string, responses: Array<{from, result}>}>}
    */
-  async requestHelp(agentNames, query) {
+  async requestHelp(agentNames, query, timeoutMs = this.config.defaultTimeout) {
     this.log(`Requesting help from: ${agentNames.join(', ')}`, 'info');
-    
+
     const correlationId = uuidv4();
-    const requests = agentNames.map(agent => 
+
+    const responsesPromise = new Promise((resolve) => {
+      const pending = {
+        responses: [],
+        expected: agentNames.length,
+        resolve,
+        timer: setTimeout(() => {
+          // Timeout: resolve with partial responses rather than hanging forever
+          this._pendingCollaborations.delete(correlationId);
+          this.log(`Collaboration ${correlationId} timed out with ${pending.responses.length}/${pending.expected} responses`, 'warn');
+          resolve(pending.responses);
+        }, timeoutMs),
+      };
+      this._pendingCollaborations.set(correlationId, pending);
+    });
+
+    await Promise.all(agentNames.map(agent =>
       this.sendMessage(agent, {
         type: 'collaboration',
         query,
         correlationId,
         replyTo: this.name,
       })
-    );
+    ));
 
-    // Store collaboration in state
-    this.state.collaborations = this.state.collaborations || [];
-    this.state.collaborations.push({
-      correlationId,
-      agents: agentNames,
-      query,
-      timestamp: Date.now(),
+    const responses = await responsesPromise;
+
+    await this.storeMemory({
+      type: 'collaboration',
+      context: { correlationId, agents: agentNames, responsesReceived: responses.length },
+      outcome: responses.length >= agentNames.length ? 'complete' : 'partial',
+      importance: 0.6,
     });
 
-    await Promise.all(requests);
-    return correlationId;
+    return { correlationId, responses };
   }
 
   /**
@@ -224,13 +274,18 @@ class BaseAgent {
     };
 
     this.state.memory.unshift(memory);
-    
-    // Limit memory size
-    if (this.state.memory.length > this.config.maxMemoryItems) {
-      // Remove least important old memories
-      this.state.memory = this.state.memory
-        .sort((a, b) => b.importance - a.importance)
-        .slice(0, this.config.maxMemoryItems);
+
+    // Limit memory size: evict the single lowest-importance entry (oldest wins
+    // ties) WITHOUT re-sorting, so the array stays newest-first — code reading
+    // state.memory[0] as "most recent" keeps working past the cap.
+    while (this.state.memory.length > this.config.maxMemoryItems) {
+      let evictIdx = 0;
+      for (let i = 1; i < this.state.memory.length; i++) {
+        if (this.state.memory[i].importance <= this.state.memory[evictIdx].importance) {
+          evictIdx = i;
+        }
+      }
+      this.state.memory.splice(evictIdx, 1);
     }
 
     await this.updateState({ memory: this.state.memory });
@@ -274,7 +329,8 @@ ${prompt}
     `.trim();
 
     try {
-      const response = await queryLLM(systemPrompt, fullPrompt, { companyId: this.companyId });
+      // Retry transient LLM failures (rate limits, network blips) with backoff
+      const response = await this.retry(() => queryLLM(systemPrompt, fullPrompt, { companyId: this.companyId }), 2);
       return response;
     } catch (error) {
       this.log(`LLM query failed: ${error.message}`, 'error');
@@ -302,7 +358,8 @@ ${prompt}
     `.trim();
 
     try {
-      const response = await queryLLMStructured(systemPrompt, fullPrompt, schema, { companyId: this.companyId });
+      // Retry transient LLM failures (rate limits, network blips) with backoff
+      const response = await this.retry(() => queryLLMStructured(systemPrompt, fullPrompt, schema, { companyId: this.companyId }), 2);
       return response;
     } catch (error) {
       this.log(`Structured LLM query failed: ${error.message}`, 'error');
@@ -344,16 +401,17 @@ Format your response as JSON when appropriate.`;
       });
 
       const result = await actionFn();
-      
+
       const duration = Date.now() - startTime;
       this.state.tasksProcessed++;
       this.state.successfulTasks++;
-      
+
       await this.updateState({
         status: 'idle',
         lastAction: actionName,
         lastActionTime: Date.now(),
         currentTask: null,
+        confidence: this._updatedConfidence(true),
       });
 
       await this.storeMemory({
@@ -370,6 +428,7 @@ Format your response as JSON when appropriate.`;
       await this.updateState({
         status: 'error',
         lastError: { message: error.message, timestamp: Date.now() },
+        confidence: this._updatedConfidence(false),
       });
 
       await this.storeMemory({
@@ -388,6 +447,18 @@ Format your response as JSON when appropriate.`;
    */
   getStateKey() {
     return `${this.companyId}:${this.name}`;
+  }
+
+  /**
+   * Running self-assessment: exponential moving average of task outcomes.
+   * Each completed task nudges confidence toward 1 (success) or 0 (failure);
+   * 0.9/0.1 weighting ≈ the last ~10 tasks dominate. Persisted via updateState
+   * so it survives restarts and reflects the agent's actual track record.
+   */
+  _updatedConfidence(success) {
+    const prev = typeof this.state.confidence === 'number' ? this.state.confidence : 0.5;
+    const next = 0.9 * prev + 0.1 * (success ? 1 : 0);
+    return Math.min(1, Math.max(0, next));
   }
 
   /**
@@ -416,18 +487,21 @@ Format your response as JSON when appropriate.`;
    */
   async retry(fn, maxRetries = this.config.retryAttempts) {
     let lastError;
-    
+
     for (let i = 0; i < maxRetries; i++) {
       try {
         return await fn();
       } catch (error) {
         lastError = error;
-        const delay = Math.pow(2, i) * 1000;
-        this.log(`Retry ${i + 1}/${maxRetries} after ${delay}ms`, 'warn');
-        await new Promise(resolve => setTimeout(resolve, delay));
+        // No point sleeping after the final attempt — just throw
+        if (i < maxRetries - 1) {
+          const delay = Math.pow(2, i) * 1000;
+          this.log(`Retry ${i + 1}/${maxRetries} after ${delay}ms`, 'warn');
+          await new Promise(resolve => setTimeout(resolve, delay));
+        }
       }
     }
-    
+
     throw lastError;
   }
 

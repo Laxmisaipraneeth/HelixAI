@@ -7,12 +7,17 @@ import { connectRabbitMQ } from './src/config/rabbitmq.js';
 import { initializeLangChain } from './src/config/langchain.js';
 import { initializeScheduler } from './src/config/scheduler.js';
 import { initializeWebSocket } from './src/websocket/socketHandler.js';
+import { assertEncryptionKey } from './src/utils/encryption.js';
 import logger from './src/utils/logger.js';
 
 const PORT = process.env.PORT || 5000;
 
 const startServer = async () => {
   try {
+    // Fail fast if the AES-256-GCM key is missing/malformed — nothing that
+    // stores credentials can run safely without it
+    assertEncryptionKey();
+
     // Connect to databases
     await connectDB();
     logger.info('MongoDB connected');

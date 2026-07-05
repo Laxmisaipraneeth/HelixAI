@@ -2,6 +2,32 @@ import BaseAgent from './base/BaseAgent.js';
 import { Incident } from '../models/index.js';
 import { v4 as uuidv4 } from 'uuid';
 
+// JSON Schema for a single-crash analysis - mirrors the shape documented in
+// getSystemPrompt() below, enforced via withStructuredOutput() instead of
+// hand-parsing raw LLM text.
+const CRASH_ANALYSIS_SCHEMA = {
+  title: 'CrashAnalysis',
+  type: 'object',
+  properties: {
+    rootCause: {
+      type: 'object',
+      properties: {
+        identified: { type: 'boolean' },
+        description: { type: 'string' },
+        component: { type: 'string' },
+        awsResource: { type: 'string' },
+        confidence: { type: 'number', minimum: 0, maximum: 1 },
+      },
+      required: ['identified', 'description', 'confidence'],
+    },
+    severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
+    impact: { type: 'string' },
+    suggestedActions: { type: 'array', items: { type: 'string' } },
+    requiresHuman: { type: 'boolean' },
+  },
+  required: ['rootCause', 'severity', 'suggestedActions'],
+};
+
 /**
  * CrashDiagnosticAgent - Investigates crashes and errors
  * Enriched with REAL-TIME AWS EC2 status + Lambda error metrics for context
@@ -156,6 +182,7 @@ Provide your analysis in JSON format:
     const rootCauses = investigations.filter(i => i.rootCause?.identified).map(i => i.rootCause);
     const avgConfidence = investigations.reduce((sum, i) => sum + (i.confidence || 0), 0) / (investigations.length || 1);
 
+    let peerCorroboration = null;
     if (avgConfidence > this.config.confidenceThreshold) {
       await this.sendMessage('Recovery', {
         type: 'request',
@@ -163,7 +190,18 @@ Provide your analysis in JSON format:
         priority: 5,
       });
     } else if (avgConfidence > this.config.escalationThreshold) {
-      await this.requestHelp(['LogIntelligence', 'AnomalyDetection'], { type: 'correlation_request', data: errors });
+      // Ask peers to corroborate and actually wait for their answers
+      // (15s cap so an orchestrator step can't stall on a silent peer)
+      const { responses } = await this.requestHelp(
+        ['LogIntelligence', 'AnomalyDetection'],
+        { type: 'correlation_request', data: errors },
+        15000
+      );
+      peerCorroboration = {
+        agentsQueried: 2,
+        responsesReceived: responses.length,
+        responses: responses.map(r => ({ from: r.from, severity: r.result?.severity, confidence: r.result?.confidence })),
+      };
     } else {
       await this.createIncident({ errors, investigations, reason: 'Low confidence analysis - requires human review' });
     }
@@ -178,6 +216,7 @@ Provide your analysis in JSON format:
       investigationsCompleted: investigations.length,
       rootCausesIdentified: rootCauses.length,
       confidence: avgConfidence,
+      peerCorroboration,
       investigations,
       awsContext: awsContext ? {
         unhealthyEC2: awsContext.ec2.filter(i => !i.healthy).length,
@@ -205,22 +244,17 @@ Provide your analysis in JSON format:
       stackAnalysis = this.parseStackTrace(error.stackTrace || error.parsed?.stackTrace);
     }
 
-    let llmAnalysis = null;
+    let parsedAnalysis = null;
     try {
-      llmAnalysis = await this.queryLLM('Analyze this crash and identify root cause:', {
+      parsedAnalysis = await this.queryLLMStructured('Analyze this crash and identify root cause:', {
         error: { message: error.message, level: error.level, service: error.source?.service, stackTrace: stackAnalysis?.summary },
         awsInfraState: awsContext ? {
           unhealthyInstances: awsContext.ec2.filter(i => !i.healthy),
           lambdaErrors: awsContext.lambda,
           activeAlarms: awsContext.alarms.map(a => a.alarmName),
         } : 'AWS context not available',
-      });
+      }, CRASH_ANALYSIS_SCHEMA);
     } catch (e) { this.log('LLM analysis failed', 'warn'); }
-
-    let parsedAnalysis = null;
-    if (llmAnalysis) {
-      try { parsedAnalysis = JSON.parse(llmAnalysis); } catch (e) { parsedAnalysis = { description: llmAnalysis }; }
-    }
 
     return {
       error: { message: error.message?.substring(0, 200), service: error.source?.service, signature: error.signature },

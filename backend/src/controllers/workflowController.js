@@ -1,5 +1,6 @@
 import { Workflow, WorkflowExecution } from '../models/index.js';
 import { getOrchestrator } from '../orchestrator/AgentOrchestrator.js';
+import { scheduleWorkflow, unscheduleWorkflow } from '../config/scheduler.js';
 
 // Cycle detection using DFS
 const hasCycle = (nodes, edges) => {
@@ -52,6 +53,8 @@ export const createWorkflow = async (req, res, next) => {
       return res.status(400).json({ error: 'Circular dependency detected in workflow graph' });
     }
     const workflow = await Workflow.create({ company: req.companyId, createdBy: req.user._id, ...req.body });
+    // Register a cron job if this is an active scheduled workflow
+    if (workflow.isActive) scheduleWorkflow(workflow);
     res.status(201).json({ workflow });
   } catch (error) {
     next(error);
@@ -69,6 +72,12 @@ export const updateWorkflow = async (req, res, next) => {
       { new: true }
     );
     if (!workflow) return res.status(404).json({ error: 'Workflow not found or is system workflow' });
+    // Re-sync the cron job: (re)schedule if active+scheduled, otherwise clear any existing job
+    if (workflow.isActive && workflow.trigger?.type === 'scheduled') {
+      scheduleWorkflow(workflow);
+    } else {
+      unscheduleWorkflow(workflow._id);
+    }
     res.json({ workflow });
   } catch (error) {
     next(error);
@@ -79,6 +88,7 @@ export const deleteWorkflow = async (req, res, next) => {
   try {
     const workflow = await Workflow.findOneAndDelete({ company: req.companyId, _id: req.params.id, isSystem: false });
     if (!workflow) return res.status(404).json({ error: 'Workflow not found or is system workflow' });
+    unscheduleWorkflow(workflow._id);
     res.json({ message: 'Workflow deleted' });
   } catch (error) {
     next(error);
