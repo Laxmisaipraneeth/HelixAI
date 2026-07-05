@@ -84,10 +84,6 @@ const incidentSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Incident',
   }],
-  relatedLogs: [{
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'LogEntry',
-  }],
   relatedAnomalies: [{
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Anomaly',

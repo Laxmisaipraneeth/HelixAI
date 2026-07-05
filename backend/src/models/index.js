@@ -7,10 +7,8 @@ import Workflow from './Workflow.js';
 import WorkflowExecution from './WorkflowExecution.js';
 import Message from './Message.js';
 import Incident from './Incident.js';
-import LogEntry from './LogEntry.js';
 import Anomaly from './Anomaly.js';
 import Resource from './Resource.js';
-import Recovery from './Recovery.js';
 import Recommendation from './Recommendation.js';
 import CostAnalysis from './CostAnalysis.js';
 import PendingAction from './PendingAction.js';
@@ -25,10 +23,8 @@ export {
   WorkflowExecution,
   Message,
   Incident,
-  LogEntry,
   Anomaly,
   Resource,
-  Recovery,
   Recommendation,
   CostAnalysis,
   PendingAction,

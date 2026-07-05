@@ -1,4 +1,4 @@
-import { Incident, LogEntry, Anomaly, Recovery } from '../models/index.js';
+import { Incident, Anomaly } from '../models/index.js';
 import mongoose from 'mongoose';
 
 // Get all incidents
@@ -80,13 +80,13 @@ export const getIncidentDetails = async (req, res, next) => {
     const incident = await Incident.findOne({ company: req.companyId, _id: req.params.id });
     if (!incident) return res.status(404).json({ error: 'Incident not found' });
 
-    const [logs, anomalies, recoveries] = await Promise.all([
-      LogEntry.find({ relatedIncident: incident._id }).limit(20),
-      Anomaly.find({ relatedIncident: incident._id }),
-      Recovery.find({ incident: incident._id }),
-    ]);
+    const anomalies = await Anomaly.find({ relatedIncident: incident._id });
 
-    res.json({ incident, logs, anomalies, recoveries });
+    // logs/recoveries kept for response-shape compatibility: the LogEntry and
+    // Recovery collections were never written to (logs are fetched live from
+    // CloudWatch; PendingAction is the recovery audit record), so these reads
+    // always returned []. The models were removed.
+    res.json({ incident, logs: [], anomalies, recoveries: [] });
   } catch (error) {
     next(error);
   }

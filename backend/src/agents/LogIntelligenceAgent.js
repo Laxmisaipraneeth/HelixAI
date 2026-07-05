@@ -1,5 +1,4 @@
 import BaseAgent from './base/BaseAgent.js';
-import { Incident } from '../models/index.js';
 import { createSignature } from '../utils/helpers.js';
 
 /**
